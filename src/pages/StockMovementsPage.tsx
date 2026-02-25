@@ -216,6 +216,327 @@ const StockMovementsPage: React.FC = () => {
   const todaySales = movements.filter((m) => m.date === today()).reduce((s, m) => s + m.quantity, 0);
   const totalUnits = movements.reduce((s, m) => s + m.quantity, 0);
 
+  /* ─────────────────────────────────────────────
+     SALES REPORT
+  ───────────────────────────────────────────── */
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [allMovements, setAllMovements] = useState<StockMovement[]>([]);
+  const [reportFrom, setReportFrom] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  });
+  const [reportTo, setReportTo] = useState(today);
+
+  const openReport = async () => {
+    setReportOpen(true);
+    setReportLoading(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, "stockMovements"), orderBy("date", "desc"))
+      );
+      setAllMovements(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })));
+    } finally {
+      setReportLoading(false);
+    }
+  };
+
+  const setQuickPeriod = (period: "today" | "week" | "month" | "lastMonth" | "last30" | "all") => {
+    const now = new Date();
+    const y = now.getFullYear(), mo = now.getMonth();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    switch (period) {
+      case "today":
+        setReportFrom(today()); setReportTo(today()); break;
+      case "week": {
+        const d = new Date(now);
+        d.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+        setReportFrom(d.toISOString().split("T")[0]); setReportTo(today()); break;
+      }
+      case "month":
+        setReportFrom(`${y}-${pad(mo + 1)}-01`); setReportTo(today()); break;
+      case "lastMonth": {
+        const py = mo === 0 ? y - 1 : y, pm = mo === 0 ? 12 : mo;
+        const lastDay = new Date(py, pm, 0).getDate();
+        setReportFrom(`${py}-${pad(pm)}-01`); setReportTo(`${py}-${pad(pm)}-${lastDay}`); break;
+      }
+      case "last30": {
+        const d = new Date(now); d.setDate(now.getDate() - 30);
+        setReportFrom(d.toISOString().split("T")[0]); setReportTo(today()); break;
+      }
+      case "all": setReportFrom(""); setReportTo(""); break;
+    }
+  };
+
+  const fmtDateStr = (s: string) =>
+    s ? new Date(s + "T00:00:00").toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "";
+
+  const fmtRs = (n: number) =>
+    n > 0 ? `Rs. ${n.toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
+
+  /* Compute report analytics from allMovements + date filter */
+  const getReportData = () => {
+    const filtered = allMovements.filter((m) => {
+      const d = m.date ?? new Date(m.createdAt).toISOString().split("T")[0];
+      if (reportFrom && d < reportFrom) return false;
+      if (reportTo && d > reportTo) return false;
+      return true;
+    });
+
+    const totalOrders = filtered.length;
+    const totalUnitsR = filtered.reduce((s, m) => s + m.quantity, 0);
+    const totalRevenue = filtered.reduce((s, m) => s + (m.unitPrice ? m.unitPrice * m.quantity : 0), 0);
+    const hasRevenue = filtered.some((m) => m.unitPrice);
+
+    // By product
+    type PStat = { name: string; brand: string; orders: number; units: number; revenue: number };
+    const byProduct = new Map<string, PStat>();
+    filtered.forEach((m) => {
+      const p = getProduct(m.productId);
+      if (!p) return;
+      const e = byProduct.get(p.id) ?? { name: p.name, brand: p.brandTag, orders: 0, units: 0, revenue: 0 };
+      e.orders++; e.units += m.quantity;
+      if (m.unitPrice) e.revenue += m.unitPrice * m.quantity;
+      byProduct.set(p.id, e);
+    });
+    const productStats = Array.from(byProduct.values()).sort((a, b) => b.units - a.units);
+
+    // By customer
+    type CStat = { name: string; city: string; orders: number; units: number; revenue: number };
+    const byCustomer = new Map<string, CStat>();
+    filtered.forEach((m) => {
+      const key = m.customerId ?? "__none__";
+      const c = m.customerId ? getCustomer(m.customerId) : null;
+      const e = byCustomer.get(key) ?? { name: c?.shopName ?? "Not linked", city: c?.city ?? "—", orders: 0, units: 0, revenue: 0 };
+      e.orders++; e.units += m.quantity;
+      if (m.unitPrice) e.revenue += m.unitPrice * m.quantity;
+      byCustomer.set(key, e);
+    });
+    const customerStats = Array.from(byCustomer.values()).sort((a, b) => b.units - a.units);
+
+    // By city
+    type CityStat = { city: string; orders: number; units: number; revenue: number };
+    const byCity = new Map<string, CityStat>();
+    filtered.forEach((m) => {
+      const c = m.customerId ? getCustomer(m.customerId) : null;
+      const city = c?.city ?? "Unknown";
+      const e = byCity.get(city) ?? { city, orders: 0, units: 0, revenue: 0 };
+      e.orders++; e.units += m.quantity;
+      if (m.unitPrice) e.revenue += m.unitPrice * m.quantity;
+      byCity.set(city, e);
+    });
+    const cityStats = Array.from(byCity.values()).sort((a, b) => b.units - a.units);
+
+    // Monthly timeline
+    type MonthStat = { monthKey: string; label: string; orders: number; units: number; revenue: number };
+    const byMonth = new Map<string, MonthStat>();
+    filtered.forEach((m) => {
+      const d = m.date ?? new Date(m.createdAt).toISOString().split("T")[0];
+      const mk = d.slice(0, 7);
+      const label = new Date(mk + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" });
+      const e = byMonth.get(mk) ?? { monthKey: mk, label, orders: 0, units: 0, revenue: 0 };
+      e.orders++; e.units += m.quantity;
+      if (m.unitPrice) e.revenue += m.unitPrice * m.quantity;
+      byMonth.set(mk, e);
+    });
+    const monthStats = Array.from(byMonth.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, v]) => v);
+
+    const periodLabel =
+      reportFrom || reportTo
+        ? `${reportFrom ? fmtDateStr(reportFrom) : "Beginning"} — ${reportTo ? fmtDateStr(reportTo) : "Today"}`
+        : "All time";
+
+    return { filtered, totalOrders, totalUnitsR, totalRevenue, hasRevenue, productStats, customerStats, cityStats, monthStats, periodLabel };
+  };
+
+  /* Live preview for modal header */
+  const reportPreview = (() => {
+    if (!allMovements.length) return null;
+    const { totalOrders, totalUnitsR, totalRevenue } = getReportData();
+    return { totalOrders, totalUnitsR, totalRevenue };
+  })();
+
+  /* ── Export PDF ── */
+  const exportReportPDF = () => {
+    const { filtered, totalOrders, totalUnitsR, totalRevenue, hasRevenue,
+      productStats, customerStats, cityStats, monthStats, periodLabel } = getReportData();
+    const ts = new Date().toLocaleString("en-GB");
+
+    const th = `background:#1e3a2e;color:#4ade80;padding:7px 10px;text-align:left;border:1px solid #2d5a40;font-weight:600;font-size:11px;`;
+    const thR = th + "text-align:right;";
+    const td = `padding:6px 10px;border:1px solid #e5e7eb;font-size:11px;`;
+    const tdR = td + "text-align:right;";
+    const alt = `background:#f9fafb;`;
+
+    const tbl = (headers: [string, boolean][], rows: (string | number)[][]) => {
+      if (!rows.length) return `<p style="color:#9ca3af;font-size:11px;margin:4px 0 16px">No data</p>`;
+      return `<table style="border-collapse:collapse;width:100%;margin-bottom:1.4rem;font-size:11px;">
+        <thead><tr>${headers.map(([h, r]) => `<th style="${r ? thR : th}">${h}</th>`).join("")}</tr></thead>
+        <tbody>${rows.map((row, i) =>
+        `<tr style="${i % 2 === 1 ? alt : ""}">${row.map((c, ci) =>
+          `<td style="${headers[ci]?.[1] ? tdR : td}">${c}</td>`
+        ).join("")}</tr>`
+      ).join("")}</tbody>
+      </table>`;
+    };
+
+    // Monthly bar chart (SVG)
+    const maxUnits = Math.max(...monthStats.map((m) => m.units), 1);
+    const barW = 36, barGap = 8, chartH = 80;
+    const barChart = monthStats.length > 1 ? `
+      <svg width="${monthStats.length * (barW + barGap)}" height="${chartH + 28}" style="overflow:visible;display:block;margin:8px 0 1.4rem;">
+        ${monthStats.map((m, i) => {
+      const h = Math.max(4, Math.round((m.units / maxUnits) * chartH));
+      const x = i * (barW + barGap);
+      return `<rect x="${x}" y="${chartH - h}" width="${barW}" height="${h}" rx="3" fill="#22c55e" opacity="0.85"/>
+              <text x="${x + barW / 2}" y="${chartH + 12}" text-anchor="middle" font-size="8" fill="#6b7280">${m.label}</text>
+              <text x="${x + barW / 2}" y="${chartH - h - 3}" text-anchor="middle" font-size="8" fill="#15803d" font-weight="bold">${m.units}</text>`;
+    }).join("")}
+      </svg>` : "";
+
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/>
+      <title>Richel Garden — Sales Report</title>
+      <style>
+        body{font-family:'Segoe UI',Arial,sans-serif;margin:0;padding:2rem;color:#111;background:#fff;}
+        h1{color:#15803d;margin:0 0 0.15rem;font-size:1.4rem;}
+        .meta{color:#6b7280;font-size:11px;margin-bottom:1.2rem;}
+        .summary{display:flex;flex-wrap:wrap;gap:1rem;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:12px 16px;margin-bottom:1.4rem;}
+        .summary .box{display:flex;flex-direction:column;}
+        .summary .num{font-size:1.5rem;font-weight:700;color:#15803d;line-height:1.1;}
+        .summary .lbl{font-size:10px;color:#6b7280;margin-top:2px;}
+        .sec{font-size:12px;font-weight:700;color:#15803d;margin:1rem 0 0.35rem;text-transform:uppercase;letter-spacing:.05em;border-bottom:2px solid #dcfce7;padding-bottom:4px;}
+        @media print{body{padding:1rem;}@page{margin:1.5cm;}}
+      </style></head><body>
+      <h1>📊 Richel Garden — Sales Report</h1>
+      <div class="meta">Period: <strong>${periodLabel}</strong> · Generated: ${ts}</div>
+
+      <div class="summary">
+        <div class="box"><span class="num">${totalOrders}</span><span class="lbl">Total orders</span></div>
+        <div class="box"><span class="num">${totalUnitsR}</span><span class="lbl">Units sold</span></div>
+        ${hasRevenue ? `<div class="box"><span class="num">${fmtRs(totalRevenue)}</span><span class="lbl">Total revenue</span></div>` : ""}
+        <div class="box"><span class="num">${productStats.length}</span><span class="lbl">Products sold</span></div>
+        <div class="box"><span class="num">${customerStats.filter(c => c.name !== "Not linked").length}</span><span class="lbl">Customers</span></div>
+        <div class="box"><span class="num">${cityStats.filter(c => c.city !== "Unknown").length}</span><span class="lbl">Cities</span></div>
+      </div>
+
+      ${monthStats.length > 1 ? `<div class="sec">Monthly Trend</div>${barChart}` : ""}
+
+      <div class="sec">Sales by Product</div>
+      ${tbl(
+        [["Product", false], ["Brand", false], ["Orders", true], ["Units Sold", true], ...(hasRevenue ? [["Revenue (Rs.)", true] as [string, boolean]] : [])],
+        productStats.map((p) => [p.name, p.brand, p.orders, p.units, ...(hasRevenue ? [fmtRs(p.revenue)] : [])])
+      )}
+
+      <div class="sec">Sales by Customer</div>
+      ${tbl(
+        [["Shop / Customer", false], ["City", false], ["Orders", true], ["Units", true], ...(hasRevenue ? [["Revenue (Rs.)", true] as [string, boolean]] : [])],
+        customerStats.map((c) => [c.name, c.city, c.orders, c.units, ...(hasRevenue ? [fmtRs(c.revenue)] : [])])
+      )}
+
+      <div class="sec">Sales by Location (City)</div>
+      ${tbl(
+        [["City", false], ["Orders", true], ["Units", true], ...(hasRevenue ? [["Revenue (Rs.)", true] as [string, boolean]] : [])],
+        cityStats.map((c) => [c.city, c.orders, c.units, ...(hasRevenue ? [fmtRs(c.revenue)] : [])])
+      )}
+
+      ${monthStats.length > 0 ? `<div class="sec">Monthly Breakdown</div>
+      ${tbl(
+        [["Month", false], ["Orders", true], ["Units", true], ...(hasRevenue ? [["Revenue (Rs.)", true] as [string, boolean]] : [])],
+        monthStats.map((m) => [m.label, m.orders, m.units, ...(hasRevenue ? [fmtRs(m.revenue)] : [])])
+      )}` : ""}
+
+      <div class="sec">All Sales (${filtered.length} records)</div>
+      ${tbl(
+        [["Date", false], ["Product", false], ["Customer", false], ["City", false], ["Qty", true], ...(hasRevenue ? [["Unit Price", true] as [string, boolean], ["Total", true] as [string, boolean]] : [])],
+        filtered.map((m) => {
+          const p = getProduct(m.productId);
+          const c = m.customerId ? getCustomer(m.customerId) : null;
+          const d = m.date ?? new Date(m.createdAt).toISOString().split("T")[0];
+          const dateStr = new Date(d + "T00:00:00").toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+          return [
+            dateStr,
+            p?.name ?? "Unknown",
+            c?.shopName ?? "—",
+            c?.city ?? "—",
+            m.quantity,
+            ...(hasRevenue ? [m.unitPrice ? `Rs. ${m.unitPrice.toFixed(2)}` : "—", m.unitPrice ? fmtRs(m.unitPrice * m.quantity) : "—"] : [])
+          ];
+        })
+      )}
+    </body></html>`;
+
+    const win = window.open("", "_blank", "width=1000,height=750");
+    if (win) { win.document.write(html); win.document.close(); win.focus(); setTimeout(() => win.print(), 400); }
+    setReportOpen(false);
+  };
+
+  /* ── Export CSV ── */
+  const exportReportCSV = () => {
+    const { filtered, totalOrders, totalUnitsR, totalRevenue, hasRevenue,
+      productStats, customerStats, cityStats, monthStats, periodLabel } = getReportData();
+    const ts = new Date().toLocaleString("en-GB");
+    const rows: string[] = [
+      `Richel Garden — Sales Report,Period: ${periodLabel},Generated: ${ts}`,
+      "",
+      "SUMMARY",
+      "Total Orders,Total Units,Total Revenue (Rs.),Products Sold,Customers,Cities",
+      `${totalOrders},${totalUnitsR},${hasRevenue ? totalRevenue.toFixed(2) : "N/A"},${productStats.length},${customerStats.filter(c => c.name !== "Not linked").length},${cityStats.filter(c => c.city !== "Unknown").length}`,
+      "",
+      "BY PRODUCT",
+      hasRevenue ? "Product,Brand,Orders,Units,Revenue (Rs.)" : "Product,Brand,Orders,Units",
+      ...productStats.map((p) =>
+        hasRevenue ? `"${p.name}","${p.brand}",${p.orders},${p.units},${p.revenue.toFixed(2)}`
+          : `"${p.name}","${p.brand}",${p.orders},${p.units}`
+      ),
+      "",
+      "BY CUSTOMER",
+      hasRevenue ? "Customer,City,Orders,Units,Revenue (Rs.)" : "Customer,City,Orders,Units",
+      ...customerStats.map((c) =>
+        hasRevenue ? `"${c.name}","${c.city}",${c.orders},${c.units},${c.revenue.toFixed(2)}`
+          : `"${c.name}","${c.city}",${c.orders},${c.units}`
+      ),
+      "",
+      "BY CITY",
+      hasRevenue ? "City,Orders,Units,Revenue (Rs.)" : "City,Orders,Units",
+      ...cityStats.map((c) =>
+        hasRevenue ? `"${c.city}",${c.orders},${c.units},${c.revenue.toFixed(2)}`
+          : `"${c.city}",${c.orders},${c.units}`
+      ),
+      "",
+      "MONTHLY BREAKDOWN",
+      hasRevenue ? "Month,Orders,Units,Revenue (Rs.)" : "Month,Orders,Units",
+      ...monthStats.map((m) =>
+        hasRevenue ? `"${m.label}",${m.orders},${m.units},${m.revenue.toFixed(2)}`
+          : `"${m.label}",${m.orders},${m.units}`
+      ),
+      "",
+      "ALL SALES",
+      hasRevenue ? "Date,Product,Brand,Customer,City,Quantity,Unit Price (Rs.),Total (Rs.),Note"
+        : "Date,Product,Brand,Customer,City,Quantity,Note",
+      ...filtered.map((m) => {
+        const p = getProduct(m.productId);
+        const c = m.customerId ? getCustomer(m.customerId) : null;
+        const d = m.date ?? new Date(m.createdAt).toISOString().split("T")[0];
+        const dateStr = new Date(d + "T00:00:00").toLocaleDateString("en-GB");
+        const base = `"${dateStr}","${p?.name ?? "Unknown"}","${p?.brandTag ?? ""}","${c?.shopName ?? "—"}","${c?.city ?? "—"}",${m.quantity}`;
+        return hasRevenue
+          ? `${base},${m.unitPrice ?? ""},${m.unitPrice ? (m.unitPrice * m.quantity).toFixed(2) : ""},"${m.note ?? ""}"`
+          : `${base},"${m.note ?? ""}"`;
+      })
+    ];
+
+    const blob = new Blob(["\uFEFF" + rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `richel-garden-sales-report-${new Date().toISOString().split("T")[0]}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setReportOpen(false);
+  };
+
   return (
     <div>
       <div className="page-title">Sales</div>
@@ -415,7 +736,186 @@ const StockMovementsPage: React.FC = () => {
         </div>
       </div>
 
-      <button className="fab" onClick={openAdd} title="Record sale">＋</button>
+      {/* ── FABs ── */}
+      <button className="fab" onClick={openAdd} title="Record sale" style={{ right: "1.25rem" }}>＋</button>
+
+      {/* Sales Report FAB */}
+      <button
+        className="fab"
+        onClick={openReport}
+        title="Sales report"
+        style={{
+          right: "5.1rem",
+          background: "linear-gradient(135deg, #8b5cf6, #a78bfa, #c4b5fd)",
+          boxShadow: "0 6px 24px rgba(139,92,246,0.55)",
+          fontSize: "1.25rem"
+        }}
+      >
+        📊
+      </button>
+
+      {/* ── Sales Report Modal ── */}
+      <Modal open={reportOpen} onClose={() => setReportOpen(false)} title="Sales Report">
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+
+          {/* Quick period pills */}
+          <div>
+            <div style={{ fontSize: "0.7rem", color: "#6b7280", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "0.45rem" }}>
+              Quick select period
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+              {([
+                { key: "today",     label: "Today" },
+                { key: "week",      label: "This Week" },
+                { key: "month",     label: "This Month" },
+                { key: "lastMonth", label: "Last Month" },
+                { key: "last30",    label: "Last 30 Days" },
+                { key: "all",       label: "All Time" },
+              ] as { key: "today"|"week"|"month"|"lastMonth"|"last30"|"all"; label: string }[]).map(({ key, label }) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setQuickPeriod(key)}
+                  style={{
+                    padding: "0.3rem 0.75rem",
+                    borderRadius: "999px",
+                    border: "1px solid rgba(139,92,246,0.4)",
+                    background: "rgba(139,92,246,0.1)",
+                    color: "#c4b5fd",
+                    fontSize: "0.75rem",
+                    cursor: "pointer",
+                    fontWeight: 500
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Custom date range */}
+          <div style={{ display: "flex", gap: "0.5rem" }}>
+            <div className="field" style={{ flex: 1, margin: 0 }}>
+              <label className="field-label">From</label>
+              <input
+                className="field-input"
+                type="date"
+                value={reportFrom}
+                onChange={(e) => setReportFrom(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ flex: 1, margin: 0 }}>
+              <label className="field-label">To</label>
+              <input
+                className="field-input"
+                type="date"
+                value={reportTo}
+                onChange={(e) => setReportTo(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {/* Live preview */}
+          {reportLoading ? (
+            <div style={{ fontSize: "0.82rem", color: "#9ca3af", textAlign: "center", padding: "0.5rem 0" }}>
+              ⏳ Loading all sales data…
+            </div>
+          ) : allMovements.length > 0 && reportPreview ? (
+            <div
+              style={{
+                background: "rgba(139,92,246,0.08)",
+                border: "1px solid rgba(139,92,246,0.25)",
+                borderRadius: "0.85rem",
+                padding: "0.75rem 1rem",
+                display: "flex",
+                gap: "1.2rem",
+                flexWrap: "wrap"
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column" }}>
+                <span style={{ fontSize: "1.3rem", fontWeight: 700, color: "#c4b5fd", lineHeight: 1 }}>{reportPreview.totalOrders}</span>
+                <span style={{ fontSize: "0.68rem", color: "#9ca3af", marginTop: "2px" }}>orders in range</span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column" }}>
+                <span style={{ fontSize: "1.3rem", fontWeight: 700, color: "#c4b5fd", lineHeight: 1 }}>{reportPreview.totalUnitsR}</span>
+                <span style={{ fontSize: "0.68rem", color: "#9ca3af", marginTop: "2px" }}>units sold</span>
+              </div>
+              {reportPreview.totalRevenue > 0 && (
+                <div style={{ display: "flex", flexDirection: "column" }}>
+                  <span style={{ fontSize: "1.1rem", fontWeight: 700, color: "#c4b5fd", lineHeight: 1 }}>{fmtRs(reportPreview.totalRevenue)}</span>
+                  <span style={{ fontSize: "0.68rem", color: "#9ca3af", marginTop: "2px" }}>revenue</span>
+                </div>
+              )}
+            </div>
+          ) : allMovements.length === 0 ? (
+            <div style={{ fontSize: "0.78rem", color: "#f97316", textAlign: "center" }}>
+              ⚠ No sales data found for the selected period.
+            </div>
+          ) : null}
+
+          {/* Report includes info */}
+          <div
+            style={{
+              fontSize: "0.72rem",
+              color: "#6b7280",
+              background: "rgba(15,23,42,0.4)",
+              border: "1px solid rgba(55,65,81,0.4)",
+              borderRadius: "0.65rem",
+              padding: "0.55rem 0.8rem",
+              lineHeight: 1.6
+            }}
+          >
+            <strong style={{ color: "#9ca3af" }}>Report includes:</strong> Summary · Sales by product · By customer · By city/location · Monthly trend chart · Full sales log
+          </div>
+
+          {/* Export buttons */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem" }}>
+            <button
+              onClick={exportReportPDF}
+              disabled={reportLoading || !reportPreview || reportPreview.totalOrders === 0}
+              style={{
+                display: "flex", alignItems: "center", gap: "0.85rem",
+                background: "rgba(239,68,68,0.08)",
+                border: "1px solid rgba(239,68,68,0.35)",
+                borderRadius: "0.85rem", padding: "0.85rem 1.1rem",
+                cursor: "pointer", color: "#fff", textAlign: "left",
+                opacity: (!reportPreview || reportPreview.totalOrders === 0) ? 0.4 : 1,
+                transition: "all 0.15s"
+              }}
+            >
+              <span style={{ fontSize: "1.6rem" }}>📄</span>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>PDF Report</div>
+                <div style={{ fontSize: "0.73rem", color: "#9ca3af", marginTop: "0.1rem" }}>
+                  Print-ready · includes trend chart · save as PDF
+                </div>
+              </div>
+            </button>
+
+            <button
+              onClick={exportReportCSV}
+              disabled={reportLoading || !reportPreview || reportPreview.totalOrders === 0}
+              style={{
+                display: "flex", alignItems: "center", gap: "0.85rem",
+                background: "rgba(34,197,94,0.08)",
+                border: "1px solid rgba(34,197,94,0.35)",
+                borderRadius: "0.85rem", padding: "0.85rem 1.1rem",
+                cursor: "pointer", color: "#fff", textAlign: "left",
+                opacity: (!reportPreview || reportPreview.totalOrders === 0) ? 0.4 : 1,
+                transition: "all 0.15s"
+              }}
+            >
+              <span style={{ fontSize: "1.6rem" }}>📊</span>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>Excel / CSV</div>
+                <div style={{ fontSize: "0.73rem", color: "#9ca3af", marginTop: "0.1rem" }}>
+                  All sections in one file · opens in Excel or Google Sheets
+                </div>
+              </div>
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={modalOpen}

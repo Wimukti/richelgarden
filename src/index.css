@@ -399,7 +399,7 @@ button {
   width: 100%;
   max-height: 88vh;
   overflow-y: auto;
-  background: radial-gradient(circle at top left, rgba(59, 130, 246, 0.13), rgba(2, 6, 23, 0.99));
+  background: radial-gradient(circle at top left, #0f1e3a, #020617);
   border: 1px solid rgba(30, 64, 175, 0.55);
   border-radius: 1.4rem 1.4rem 0 0;
   padding: 1.1rem 1rem 2.5rem;
