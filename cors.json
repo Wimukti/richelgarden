@@ -1,0 +1,14 @@
+[
+  {
+    "origin": [
+      "https://richelgarden.store",
+      "https://www.richelgarden.store",
+      "https://richelgarden-ae8e1.web.app",
+      "http://localhost:5173"
+    ],
+    "method": ["GET", "POST", "PUT", "DELETE", "HEAD"],
+    "maxAgeSeconds": 3600,
+    "responseHeader": ["Content-Type", "Authorization"]
+  }
+]
+
